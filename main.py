@@ -9,8 +9,9 @@ from ttboard.mode import RPMode
 # Constants & Pin Masks
 # -----------------------------------------------------------------------------
 # uio[0]=load_weight (in), uio[1]=col_select (in), uio[2]=bist_en (in),
-# uio[3]=bist_done (out),  uio[4]=ro_en (in),      uio[5]=ro_out (out)
-UIO_OE_PICO = 0b0001_0111
+# uio[3]=bist_done (out),  uio[4]=ro_en (in),      uio[5]=ro_out (out),
+# uio[7:6]=ro_sel (in: 00=INV, 01=NOR2, 10=NAND2)
+UIO_OE_PICO = 0b1101_0111
 GOLDEN_BIST_SIG = 0xB827
 
 # Common-cathode 7-segment bitmasks (gfedcba) for digits 0-9
@@ -274,15 +275,10 @@ def _count_edges_hw_pwm(gpio_num, window_ms):
     return count, elapsed_us
 
 
-def measure_ring_osc(tt, window_ms=1000):
-    """Measures ro_out (uio[5]) using hardware PWM edge counting (with polling fallback)."""
-    tt.mode = RPMode.ASIC_RP_CONTROL
-    tt.shuttle.tt_um_systolic_array.enable()
-    tt.uio_oe_pico.value = UIO_OE_PICO
-    tt.clock_project_stop()
-
-    # Enable ring oscillator (ro_en = 1 on uio_in[4])
-    tt.uio_in.value = 0b0001_0000
+def _measure_single_ro(tt, ro_sel, window_ms):
+    """Measures one ring oscillator (ro_sel: 0=INV, 1=NOR2, 2=NAND2)."""
+    # ro_en = uio_in[4], ro_sel = uio_in[7:6]
+    tt.uio_in.value = ((ro_sel & 0x3) << 6) | 0b0001_0000
     time.sleep_ms(2)
 
     try:
@@ -310,14 +306,33 @@ def measure_ring_osc(tt, window_ms=1000):
         method = "POLL"
 
     tt.uio_in.value = 0b0000_0000
-
     raw_mhz = (div_hz * 65536.0) / 1_000_000.0
+    return method, div_hz, raw_mhz
+
+
+def measure_ring_osc(tt, window_ms=1000):
+    """Measures all three 31-stage ROs (INV, NAND2, NOR2) and prints skew ratios."""
+    tt.mode = RPMode.ASIC_RP_CONTROL
+    tt.shuttle.tt_um_systolic_array.enable()
+    tt.uio_oe_pico.value = UIO_OE_PICO
+    tt.clock_project_stop()
+
+    m_inv, div_inv, mhz_inv = _measure_single_ro(tt, 0b00, window_ms)
+    print("[{}] INV   RO divided: {:.1f} Hz | {:.2f} MHz".format(m_inv, div_inv, mhz_inv))
+
+    m_nand, div_nand, mhz_nand = _measure_single_ro(tt, 0b10, window_ms)
+    print("[{}] NAND2 RO divided: {:.1f} Hz | {:.2f} MHz".format(m_nand, div_nand, mhz_nand))
+
+    m_nor, div_nor, mhz_nor = _measure_single_ro(tt, 0b01, window_ms)
+    print("[{}] NOR2  RO divided: {:.1f} Hz | {:.2f} MHz".format(m_nor, div_nor, mhz_nor))
+
+    nor_nand = (mhz_nor / mhz_nand) if mhz_nand > 0 else 0.0
     print(
-        "[{}] RO divided: {:.1f} Hz | Estimated raw 31-stage RO: {:.2f} MHz".format(
-            method, div_hz, raw_mhz
+        "Estimated raw 31-stage RO: INV={:.2f} MHz | NAND2={:.2f} MHz | NOR2={:.2f} MHz | NOR2/NAND2={:.3f}".format(
+            mhz_inv, mhz_nand, mhz_nor, nor_nand
         )
     )
-    return raw_mhz
+    return mhz_inv, mhz_nand, mhz_nor, nor_nand
 
 
 # -----------------------------------------------------------------------------
