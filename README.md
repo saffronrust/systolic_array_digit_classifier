@@ -1,6 +1,6 @@
 # 8×8 Handwritten Digit Classifier (Tiny Tapeout Host Software)
 
-Host software and MicroPython firmware for running an **8×8 handwritten digit classifier** on a custom **2×2 INT4 Weight-Stationary Systolic Array** ASIC fabricated on **Tiny Tapeout GF 26f**.
+Host software, quantized model training, and RP2040/RP2350 MicroPython firmware for running an **8×8 handwritten digit classifier** and **on-chip Design-for-Test (DFT) characterization** on my custom **2×2 INT4 weight-stationary systolic array ASIC** (`tt_um_systolic_array`), taped out on the **Tiny Tapeout GF 26f** shuttle (GlobalFoundries 180 nm).
 
 * **Hardware ASIC Repository:** [saffronrust/2x2_systolic_array](https://github.com/saffronrust/2x2_systolic_array)
 
@@ -24,55 +24,47 @@ Because the ASIC implements unsigned 4-bit multiplication with an 8-bit accumula
 
 ## Repository Structure
 
-```text
-├── train_quantize.py    # Trains the 8x8 digit model and exports INT4 weights
-├── draw_client.py       # PC 8x8 drawing UI (local simulator + USB serial client)
-├── main.py              # MicroPython firmware for the Tiny Tapeout demo board
-└── digit_model.json     # Generated quantized weights, biases, and zero-point offset
+| File | Description |
+| :--- | :--- |
+| `train_quantize.py` | Trains a single-layer linear classifier on `scikit-learn`'s 8×8 digits dataset, quantizes weights to unsigned INT4 (`0..15`) with zero-point offset, and exports `digit_model.json`. |
+| `digit_model.json` | Exported INT4 weights (`[10][64]`), quantized biases (`[10]`), and `zero_point_w` used by both the desktop simulator and the ASIC firmware. |
+| `draw_client.py` | `tkinter` desktop app with an interactive 8×8 drawing canvas, software/hardware inference, and GUI buttons for `MATMUL`, `BIST`, `FMAX`, and `RO` bring-up. |
+| `main.py` | MicroPython firmware for the Tiny Tapeout demo board (RP2040/RP2350) implementing full 4-PE tiled inference, 7-segment display output, and serial bring-up commands. |
+
+## Quick Start
+
+### 1. Train & Export the Quantized Model
+```bash
+pip install scikit-learn numpy
+python train_quantize.py
 ```
+This generates `digit_model.json` (~90%+ test accuracy on 8×8 digits with INT4 quantization).
 
-## Quick Start (Local Simulation Mode)
+### 2. Run in Software Simulation Mode (No Hardware Needed)
+```bash
+python draw_client.py
+```
+With `SERIAL_PORT = None` at the top of `draw_client.py`, the GUI runs a bit-exact Python mirror of the 2×2 systolic array and lets you test the `MATMUL` and `BIST` preview buttons immediately.
 
-You can test the full pipeline on your PC without the physical board:
-
-1. **Install dependencies:**
+### 3. Deploy to the Tiny Tapeout Demo Board (Mid-2027 Silicon Bring-Up)
+1. Flash `main.py` and `digit_model.json` to the RP2040/RP2350 on your Tiny Tapeout demo board using [`mpremote`](https://docs.micropython.org/en/latest/reference/mpremote.html):
    ```bash
-   pip install scikit-learn numpy pyserial
-   ```
-2. **Train and export the INT4 model:**
-   ```bash
-   python train_quantize.py
-   ```
-   This generates `digit_model.json` and prints the quantized test accuracy (~93–96%).
-3. **Launch the drawing app:**
-   ```bash
-   python draw_client.py
-   ```
-   Draw a digit on the 8×8 grid and click **Classify** to run inference using the local bit-exact 2×2 systolic array simulator.
-
-## Running on the Tiny Tapeout Demo Board
-
-Once your fabricated chip arrives on the Tiny Tapeout carrier board:
-
-1. **Set all physical input DIP switches on the board to OFF** so they do not conflict with the RP2040/RP2350 signals.
-2. **Install `mpremote`:**
-   ```bash
-   pip install mpremote
-   ```
-3. **Upload the model and MicroPython firmware to the board:**
-   ```bash
-   mpremote cp digit_model.json :digit_model.json
-   mpremote cp main.py :main.py
+   mpremote fs cp main.py :main.py
+   mpremote fs cp digit_model.json :digit_model.json
    mpremote reset
    ```
-   *(Linux users: if you hit a serial permission error on `/dev/ttyACM0`, run `sudo usermod -aG dialout $USER` and log back in.)*
-4. **Switch `draw_client.py` to hardware mode:**
-   * Find your board's serial port with `mpremote devs` (e.g., `/dev/ttyACM0` on Linux, `COM3` on Windows, or `/dev/cu.usbmodem...` on macOS).
-   * Update `SERIAL_PORT` at the top of `draw_client.py` from `None` to your board's port.
-   * Close `mpremote` (or Thonny) so the serial port is free, then run:
-     ```bash
-     python draw_client.py
-     ```
+2. Set `SERIAL_PORT` in `draw_client.py` to your demo board's USB serial device (e.g. `"/dev/ttyACM0"` on Linux, `"COM3"` on Windows, `"/dev/cu.usbmodem..."` on macOS) and launch `python draw_client.py`.
+
+## Silicon Bring-Up Commands
+
+You can trigger all four bring-up tests either from the **Silicon Bring-Up Commands** panel in `draw_client.py` or directly over USB serial (`115200` baud):
+
+| Command | What It Does | Expected Result |
+| :--- | :--- | :--- |
+| `MATMUL` | Runs three 6-cycle matrix test cases (`[[1,2],[3,4]] × [[5,6],[7,8]]`, max boundary `240`, and zero-flush) on real silicon. | `MATMUL SELFTEST: ALL PASS` |
+| `BIST` | Asserts `bist_en = 1` at 1 MHz for 1,024 LFSR cycles (`0xACE1` seed, `0xB400` polynomial) and reads the 16-bit MISR signature (`uo_out` low byte `0x27`, high byte `0xB8`). | `BIST: PASS 0xb827` |
+| `FMAX` | Sweeps the project clock across `1, 5, 10, 15, 20, 25, 30, 40, 50 MHz` running LBIST at each step to locate the silicon timing ceiling. | Prints `PASS`/`FAIL` per step and `Max passing frequency: <N> MHz` |
+| `RO` | Enables `ro_en = 1` and counts rising edges on `ro_out` (`uio[5]`) over 1.0 s using the RP2040/RP2350 hardware PWM counter, multiplying by $65{,}536$ to estimate the raw 31-stage oscillator speed. | Divided frequency ~`1.5–3.0 kHz` (raw 31-stage RO ~`100–200 MHz` on GF 180 nm) |
 
 ### Onboard 7-Segment Display Behavior
 

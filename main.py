@@ -1,6 +1,7 @@
 import json
 import sys
 import time
+from machine import PWM, Pin
 from ttboard.demoboard import DemoBoard
 from ttboard.mode import RPMode
 
@@ -87,50 +88,100 @@ def run_2x2_matmul(tt, A, W):
 
 
 # -----------------------------------------------------------------------------
-# 8x8 Handwritten Digit Classifier
+# 2-Layer (64->32->10) INT4 MLP Inference on tt_um_systolic_array
 # -----------------------------------------------------------------------------
 def load_model(path="digit_model.json"):
     with open(path, "r") as f:
         return json.load(f)
 
 
-def classify_pixels(tt, model, pixels):
-    """Tiles 64 pixels (0..8) through the 2x2 ASIC and returns (pred, scores)."""
-    weights = model["weights_q"]      # Shape: [10][64], unsigned 0..15
-    biases = model["biases_q"]        # Shape: [10], signed ints
-    zp_w = model["zero_point_w"]
+def _run_layer_asic(tt, x_vec, layer):
+    """Tiles a dense layer across tt_um_systolic_array using all 4 PEs."""
+    W = layer["W_uint4"]
+    zp = layer["zp"]
+    scale = layer["scale"]
+    bias = layer["bias"]
+    out_dim = len(W)
+    in_dim = len(x_vec)
 
-    init_chip(tt)
-    pixel_sum = sum(pixels)
-    scores = [0] * 10
+    x_sum = sum(x_vec)
+    out = [0.0] * out_dim
 
-    # Process 2 output classes per pass (5 passes x 32 tiles)
-    for c in range(0, 10, 2):
+    for c in range(0, out_dim, 2):
         acc0 = 0
         acc1 = 0
-        w_c0 = weights[c]
-        w_c1 = weights[c + 1]
+        w0 = W[c]
+        w1 = W[c + 1]
 
-        for k in range(0, 64, 2):
-            A = [[pixels[k], pixels[k + 1]], [0, 0]]
-            W = [
-                [w_c0[k],     w_c1[k]],
-                [w_c0[k + 1], w_c1[k + 1]],
-            ]
-            res = run_2x2_matmul(tt, A, W)
-            acc0 += res[0][0]
-            acc1 += res[0][1]
+        for k in range(0, in_dim, 4):
+            A = [[x_vec[k], x_vec[k + 1]], [x_vec[k + 2], x_vec[k + 3]]]
+            W_first = [[w0[k], w1[k]], [w0[k + 1], w1[k + 1]]]
+            W_second = [[w0[k + 2], w1[k + 2]], [w0[k + 3], w1[k + 3]]]
 
-        scores[c]     = acc0 - (zp_w * pixel_sum) + biases[c]
-        scores[c + 1] = acc1 - (zp_w * pixel_sum) + biases[c + 1]
+            r1 = run_2x2_matmul(tt, A, W_first)
+            r2 = run_2x2_matmul(tt, A, W_second)
+            acc0 += r1[0][0] + r2[1][0]
+            acc1 += r1[0][1] + r2[1][1]
+
+        out[c] = (acc0 - zp[c] * x_sum) * scale[c] + bias[c]
+        out[c + 1] = (acc1 - zp[c + 1] * x_sum) * scale[c + 1] + bias[c + 1]
+
+    return out
+
+
+def classify_pixels(tt, model, pixels):
+    """Runs 2-layer (64->32->10) INT4 MLP inference on tt_um_systolic_array."""
+    init_chip(tt)
+    z1 = _run_layer_asic(tt, pixels, model["layer1"])
+    h_int = [min(8, max(0, int(round(v)))) for v in z1]
+    scores = _run_layer_asic(tt, h_int, model["layer2"])
 
     pred = max(range(10), key=lambda i: scores[i])
     display_digit_on_7seg(tt, pred)
-    return pred, scores
+    return pred, [round(s, 2) for s in scores]
 
 
 # -----------------------------------------------------------------------------
-# Silicon Bring-Up: Logic BIST (Fmax) & Ring Oscillator
+# On-Silicon Matrix Multiplication Smoke-Test Suite
+# -----------------------------------------------------------------------------
+def run_matmul_selftest(tt):
+    """Runs the core cocotb matrix test cases on real silicon."""
+    init_chip(tt)
+    all_passed = True
+
+    cases = [
+        (
+            "Basic 2x2 matmul",
+            [[1, 2], [3, 4]],
+            [[5, 6], [7, 8]],
+            [[19, 22], [43, 50]],
+        ),
+        (
+            "Max boundary (240)",
+            [[8, 8], [8, 8]],
+            [[15, 15], [15, 15]],
+            [[240, 240], [240, 240]],
+        ),
+        (
+            "Back-to-back zero flush",
+            [[0, 0], [0, 0]],
+            [[0, 0], [0, 0]],
+            [[0, 0], [0, 0]],
+        ),
+    ]
+
+    for name, A, W, expected in cases:
+        got = run_2x2_matmul(tt, A, W)
+        ok = (got == expected)
+        all_passed = all_passed and ok
+        print("{}: {} (got={})".format(name, "PASS" if ok else "FAIL", got))
+
+    print("MATMUL SELFTEST:", "ALL PASS" if all_passed else "FAILED")
+    return all_passed
+
+
+# -----------------------------------------------------------------------------
+# Logic BIST (Fmax Sweep)
 # -----------------------------------------------------------------------------
 def run_lbist(tt, freq_hz=1_000_000):
     """Runs 1,024-cycle LBIST at freq_hz and returns (passed, signature)."""
@@ -182,8 +233,49 @@ def sweep_fmax(tt, freqs_mhz=(1, 5, 10, 15, 20, 25, 30, 40, 50)):
     return max_pass
 
 
+# -----------------------------------------------------------------------------
+# Hardware PWM Edge Counter for Ring Oscillator
+# -----------------------------------------------------------------------------
+def _count_edges_hw_pwm(gpio_num, window_ms):
+    """Uses RP2040/RP2350 PWM slice in rising-edge counter mode on an odd GPIO (PWM_B)."""
+    import machine
+
+    is_rp2350 = "RP2350" in sys.implementation._machine
+    pwm_base = 0x400A8000 if is_rp2350 else 0x40050000
+
+    # Odd GPIO pins map to PWM channel B (required for edge-counting mode)
+    if (gpio_num & 1) == 0:
+        return None
+
+    pwm_slice = (gpio_num >> 1) & 7
+    slice_offset = pwm_base + (pwm_slice * 0x14)
+    CSR = slice_offset + 0x00
+    DIV = slice_offset + 0x04
+    CTR = slice_offset + 0x08
+    TOP = slice_offset + 0x10
+
+    pin = Pin(gpio_num, Pin.IN)
+    pwm_obj = PWM(pin)
+
+    machine.mem32[CSR] = 0
+    machine.mem32[TOP] = 0xFFFF
+    machine.mem32[DIV] = 0x0010
+    machine.mem32[CTR] = 0
+
+    t0 = time.ticks_us()
+    machine.mem32[CSR] = (3 << 4) | 1  # Enable rising-edge count on channel B
+    time.sleep_ms(window_ms)
+    machine.mem32[CSR] = 0             # Freeze counter immediately
+    elapsed_us = time.ticks_diff(time.ticks_us(), t0)
+    count = machine.mem32[CTR] & 0xFFFF
+
+    pwm_obj.deinit()
+    Pin(gpio_num, Pin.IN)
+    return count, elapsed_us
+
+
 def measure_ring_osc(tt, window_ms=1000):
-    """Counts rising edges on ro_out (uio[5]) over window_ms and estimates raw RO MHz."""
+    """Measures ro_out (uio[5]) using hardware PWM edge counting (with polling fallback)."""
     tt.mode = RPMode.ASIC_RP_CONTROL
     tt.shuttle.tt_um_systolic_array.enable()
     tt.uio_oe_pico.value = UIO_OE_PICO
@@ -191,22 +283,40 @@ def measure_ring_osc(tt, window_ms=1000):
 
     # Enable ring oscillator (ro_en = 1 on uio_in[4])
     tt.uio_in.value = 0b0001_0000
+    time.sleep_ms(2)
 
-    edges = 0
-    prev = (tt.uio_out.value >> 5) & 1
-    t0 = time.ticks_ms()
-    while time.ticks_diff(time.ticks_ms(), t0) < window_ms:
-        cur = (tt.uio_out.value >> 5) & 1
-        if cur and not prev:
-            edges += 1
-        prev = cur
+    try:
+        ro_gpio = tt.pins.uio5.raw_pin.id()
+    except Exception:
+        ro_gpio = 26
 
-    # Turn ring oscillator back off
+    hw_res = _count_edges_hw_pwm(ro_gpio, window_ms)
+
+    if hw_res is not None:
+        edges, elapsed_us = hw_res
+        div_hz = (edges * 1_000_000.0) / elapsed_us
+        method = "HW_PWM"
+    else:
+        edges = 0
+        prev = (tt.uio_out.value >> 5) & 1
+        t0 = time.ticks_us()
+        while time.ticks_diff(time.ticks_us(), t0) < (window_ms * 1000):
+            cur = (tt.uio_out.value >> 5) & 1
+            if cur and not prev:
+                edges += 1
+            prev = cur
+        elapsed_us = time.ticks_diff(time.ticks_us(), t0)
+        div_hz = (edges * 1_000_000.0) / elapsed_us
+        method = "POLL"
+
     tt.uio_in.value = 0b0000_0000
 
-    div_hz = edges * (1000.0 / window_ms)
     raw_mhz = (div_hz * 65536.0) / 1_000_000.0
-    print("RO divided: {:.1f} Hz | Estimated raw 31-stage RO: {:.2f} MHz".format(div_hz, raw_mhz))
+    print(
+        "[{}] RO divided: {:.1f} Hz | Estimated raw 31-stage RO: {:.2f} MHz".format(
+            method, div_hz, raw_mhz
+        )
+    )
     return raw_mhz
 
 
@@ -217,7 +327,7 @@ def main():
     tt = DemoBoard()
     model = load_model("digit_model.json")
     init_chip(tt)
-    print("READY (send 64 comma-separated pixels, or BIST / FMAX / RO)")
+    print("READY (send 64 comma-separated pixels, or MATMUL / BIST / FMAX / RO)")
 
     while True:
         line = sys.stdin.readline()
@@ -227,7 +337,9 @@ def main():
         if not cmd:
             continue
 
-        if cmd == "BIST":
+        if cmd == "MATMUL":
+            run_matmul_selftest(tt)
+        elif cmd == "BIST":
             passed, sig = run_lbist(tt, 1_000_000)
             print("BIST:", "PASS" if passed else "FAIL", hex(sig) if sig is not None else "TIMEOUT")
         elif cmd == "FMAX":
