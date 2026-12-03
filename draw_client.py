@@ -15,6 +15,35 @@ SERIAL_PORT = None
 BAUD_RATE = 115200
 MODEL_PATH = "digit_model.json"
 
+import random
+
+# Post-P&R Typical (25C, 3.30V) RO baselines from SPEF + GF180MCU Liberty
+TT_INV_MHZ = 129.28
+TT_NAND_MHZ = 83.83
+TT_NOR_MHZ = 68.72
+TT_NOR_NAND_RATIO = 0.820
+
+
+def classify_corner(mhz_inv, nor_nand):
+    """Classifies die into FF, TT, SS, FS, or SF against calibrated TT baselines."""
+    if mhz_inv <= 0 or nor_nand <= 0:
+        return "UNKNOWN (no toggle)"
+
+    speed_rel = (mhz_inv - TT_INV_MHZ) / TT_INV_MHZ
+    skew_rel = (nor_nand - TT_NOR_NAND_RATIO) / TT_NOR_NAND_RATIO
+
+    if abs(speed_rel) < 0.12 and skew_rel <= -0.12:
+        corner = "FS (Fast NMOS / Slow PMOS)"
+    elif abs(speed_rel) < 0.12 and skew_rel >= 0.12:
+        corner = "SF (Slow NMOS / Fast PMOS)"
+    elif speed_rel >= 0.12:
+        corner = "FF (Fast NMOS / Fast PMOS)"
+    elif speed_rel <= -0.12:
+        corner = "SS (Slow NMOS / Slow PMOS)"
+    else:
+        corner = "TT (Typical / Typical)"
+
+    return f"{corner} [speed {speed_rel * 100.0:+.1f}%, skew {skew_rel * 100.0:+.1f}%]"
 
 # -----------------------------------------------------------------------------
 # Preprocessing & Software Mirror of the 2x2 INT4 Systolic Array (2-Layer MLP)
@@ -235,7 +264,7 @@ class DigitClassifierApp:
             ("MATMUL", "MATMUL", 2.0),
             ("BIST (0xB827)", "BIST", 2.0),
             ("FMAX Sweep", "FMAX", 6.0),
-            ("Ring Osc (RO)", "RO", 3.0),
+            ("Ring Osc (RO)", "RO", 5.0),
         ]
         for label, cmd, timeout_s in commands:
             btn = tk.Button(
@@ -249,8 +278,9 @@ class DigitClassifierApp:
 
         self.log_box = scrolledtext.ScrolledText(
             bringup_frame,
-            height=7,
-            width=58,
+            height=12,
+            width=90,
+            wrap=tk.WORD,
             font=("Courier", 9),
             state=tk.DISABLED,
             bg="#0f172a",
@@ -391,7 +421,20 @@ class DigitClassifierApp:
         elif cmd == "FMAX":
             self._log("FMAX sweep requires physical GF 26f hardware (SERIAL_PORT).")
         elif cmd == "RO":
-            self._log("Ring oscillator frequency requires physical GF 26f hardware (SERIAL_PORT).")
+            # Mock a typical TT die with +/-2% measurement jitter
+            inv = TT_INV_MHZ * random.uniform(0.98, 1.02)
+            nand = TT_NAND_MHZ * random.uniform(0.98, 1.02)
+            nor = TT_NOR_MHZ * random.uniform(0.98, 1.02)
+            ratio = nor / nand
+
+            self._log(f"[SIM] INV   RO divided: {inv * 1e6 / 65536.0:.1f} Hz | {inv:.2f} MHz")
+            self._log(f"[SIM] NAND2 RO divided: {nand * 1e6 / 65536.0:.1f} Hz | {nand:.2f} MHz")
+            self._log(f"[SIM] NOR2  RO divided: {nor * 1e6 / 65536.0:.1f} Hz | {nor:.2f} MHz")
+            self._log(f"Estimated process corner: {classify_corner(inv, ratio)}")
+            self._log(
+                f"Estimated raw 31-stage RO: INV={inv:.2f} MHz | NAND2={nand:.2f} MHz | "
+                f"NOR2={nor:.2f} MHz | NOR2/NAND2={ratio:.3f}"
+            )
 
 
 if __name__ == "__main__":

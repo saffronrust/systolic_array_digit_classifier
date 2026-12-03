@@ -14,6 +14,12 @@ from ttboard.mode import RPMode
 UIO_OE_PICO = 0b1101_0111
 GOLDEN_BIST_SIG = 0xB827
 
+# Post-P&R Typical (25C, 3.30V) RO baselines from SPEF + GF180MCU Liberty
+# (FF -40C/3.60V: INV=216.82, NAND2=143.20, NOR2=120.90, Ratio=0.844)
+# (SS 125C/3.00V: INV=66.82,  NAND2=42.54,  NOR2=34.24,  Ratio=0.805)
+TT_INV_MHZ = 129.28
+TT_NOR_NAND_RATIO = 0.820
+
 # Common-cathode 7-segment bitmasks (gfedcba) for digits 0-9
 SEG7_DIGITS = (
     0x3F,  # 0
@@ -310,8 +316,32 @@ def _measure_single_ro(tt, ro_sel, window_ms):
     return method, div_hz, raw_mhz
 
 
+def _classify_corner(mhz_inv, nor_nand):
+    """Classifies die into FF, TT, SS, FS, or SF against calibrated TT baselines."""
+    if mhz_inv <= 0 or nor_nand <= 0:
+        return "UNKNOWN (no toggle)"
+
+    speed_rel = (mhz_inv - TT_INV_MHZ) / TT_INV_MHZ
+    skew_rel = (nor_nand - TT_NOR_NAND_RATIO) / TT_NOR_NAND_RATIO
+
+    if abs(speed_rel) < 0.12 and skew_rel <= -0.12:
+        corner = "FS (Fast NMOS / Slow PMOS)"
+    elif abs(speed_rel) < 0.12 and skew_rel >= 0.12:
+        corner = "SF (Slow NMOS / Fast PMOS)"
+    elif speed_rel >= 0.12:
+        corner = "FF (Fast NMOS / Fast PMOS)"
+    elif speed_rel <= -0.12:
+        corner = "SS (Slow NMOS / Slow PMOS)"
+    else:
+        corner = "TT (Typical / Typical)"
+
+    return "{} [speed {:+.1f}%, skew {:+.1f}%]".format(
+        corner, speed_rel * 100.0, skew_rel * 100.0
+    )
+
+
 def measure_ring_osc(tt, window_ms=1000):
-    """Measures all three 31-stage ROs (INV, NAND2, NOR2) and prints skew ratios."""
+    """Measures all three 31-stage ROs (INV, NAND2, NOR2) and prints corner classification."""
     tt.mode = RPMode.ASIC_RP_CONTROL
     tt.shuttle.tt_um_systolic_array.enable()
     tt.uio_oe_pico.value = UIO_OE_PICO
@@ -327,6 +357,7 @@ def measure_ring_osc(tt, window_ms=1000):
     print("[{}] NOR2  RO divided: {:.1f} Hz | {:.2f} MHz".format(m_nor, div_nor, mhz_nor))
 
     nor_nand = (mhz_nor / mhz_nand) if mhz_nand > 0 else 0.0
+    print("Estimated process corner: {}".format(_classify_corner(mhz_inv, nor_nand)))
     print(
         "Estimated raw 31-stage RO: INV={:.2f} MHz | NAND2={:.2f} MHz | NOR2={:.2f} MHz | NOR2/NAND2={:.3f}".format(
             mhz_inv, mhz_nand, mhz_nor, nor_nand
