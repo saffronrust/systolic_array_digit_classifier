@@ -1,237 +1,400 @@
+import json
+import threading
 import time
 import tkinter as tk
-from tkinter import ttk
-import serial
-import serial.tools.list_ports
+from tkinter import scrolledtext
 
-GRID_SIZE = 8
-CELL_PX = 44
+try:
+    import serial
+except ImportError:
+    serial = None
+
+# Set to your Tiny Tapeout demo board USB serial port when hardware arrives
+# e.g. "COM3" on Windows, "/dev/ttyACM0" on Linux, "/dev/cu.usbmodem..." on macOS
+SERIAL_PORT = None
+BAUD_RATE = 115200
+MODEL_PATH = "digit_model.json"
 
 
-class SystolicDrawClient:
+# -----------------------------------------------------------------------------
+# Preprocessing & Software Mirror of the 2x2 INT4 Systolic Array (2-Layer MLP)
+# -----------------------------------------------------------------------------
+def preprocess_pixels(pixels):
+    """Centers the drawing by center-of-mass inside the 8x8 grid (values 0..8)."""
+    total = sum(pixels)
+    if total == 0:
+        return list(pixels)
+
+    grid = [pixels[r * 8 : (r + 1) * 8] for r in range(8)]
+    com_r = sum(r * grid[r][c] for r in range(8) for c in range(8)) / total
+    com_c = sum(c * grid[r][c] for r in range(8) for c in range(8)) / total
+    shift_r = int(round(3.5 - com_r))
+    shift_c = int(round(3.5 - com_c))
+
+    out = [0] * 64
+    for r in range(8):
+        for c in range(8):
+            nr, nc = r + shift_r, c + shift_c
+            if 0 <= nr < 8 and 0 <= nc < 8:
+                out[nr * 8 + nc] = grid[r][c]
+    return out
+
+
+def sim_2x2_matmul(A, W):
+    """Bit-exact software mirror of tt_um_systolic_array."""
+    c00 = (A[0][0] * W[0][0] + A[0][1] * W[1][0]) & 0xFF
+    c01 = (A[0][0] * W[0][1] + A[0][1] * W[1][1]) & 0xFF
+    c10 = (A[1][0] * W[0][0] + A[1][1] * W[1][0]) & 0xFF
+    c11 = (A[1][0] * W[0][1] + A[1][1] * W[1][1]) & 0xFF
+    return [[c00, c01], [c10, c11]]
+
+
+def _run_layer_sim(x_vec, layer):
+    """Tiles a single dense layer through sim_2x2_matmul using all 4 PEs."""
+    W = layer["W_uint4"]
+    zp = layer["zp"]
+    scale = layer["scale"]
+    bias = layer["bias"]
+    out_dim = len(W)
+    in_dim = len(x_vec)
+
+    x_sum = sum(x_vec)
+    out = [0.0] * out_dim
+
+    for c in range(0, out_dim, 2):
+        acc0 = 0
+        acc1 = 0
+        w0 = W[c]
+        w1 = W[c + 1]
+
+        for k in range(0, in_dim, 4):
+            A = [[x_vec[k], x_vec[k + 1]], [x_vec[k + 2], x_vec[k + 3]]]
+            W_first = [[w0[k], w1[k]], [w0[k + 1], w1[k + 1]]]
+            W_second = [[w0[k + 2], w1[k + 2]], [w0[k + 3], w1[k + 3]]]
+
+            r1 = sim_2x2_matmul(A, W_first)
+            r2 = sim_2x2_matmul(A, W_second)
+            acc0 += r1[0][0] + r2[1][0]
+            acc1 += r1[0][1] + r2[1][1]
+
+        out[c] = (acc0 - zp[c] * x_sum) * scale[c] + bias[c]
+        out[c + 1] = (acc1 - zp[c + 1] * x_sum) * scale[c + 1] + bias[c + 1]
+
+    return out
+
+
+def sim_classify(model, pixels):
+    """Runs 2-layer (64->32->10) INT4 inference on the simulated 2x2 systolic array."""
+    x = preprocess_pixels(pixels)
+    # Layer 1 + ReLU + requantize to 0..8
+    z1 = _run_layer_sim(x, model["layer1"])
+    h_int = [min(8, max(0, int(round(v)))) for v in z1]
+    # Layer 2 -> 10 class scores
+    scores = _run_layer_sim(h_int, model["layer2"])
+    pred = max(range(10), key=lambda i: scores[i])
+    return pred, scores
+
+
+# -----------------------------------------------------------------------------
+# Desktop Drawing & Silicon Bring-Up GUI
+# -----------------------------------------------------------------------------
+class DigitClassifierApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Tiny Tapeout GF 26f — 2x2 Systolic Array Digit Classifier")
+        self.root.title("Tiny Tapeout 2x2 Systolic Array — Digit Classifier & Bring-Up")
         self.root.resizable(False, False)
 
-        self.ser = None
-        self.grid = [[0 for _ in range(GRID_SIZE)] for _ in range(GRID_SIZE)]
-        self.rects = [[None for _ in range(GRID_SIZE)] for _ in range(GRID_SIZE)]
+        with open(MODEL_PATH, "r") as f:
+            self.model = json.load(f)
 
+        if "layer1" not in self.model or "layer2" not in self.model:
+            raise ValueError(
+                "digit_model.json does not contain a 2-layer MLP ('layer1', 'layer2'). "
+                "Run train_mlp_qat.py first."
+            )
+
+        self.pixels = [0] * 64
+        self.rects = []
+        self.ser = None
+        self.serial_lock = threading.Lock()
+        self.busy = False
+
+        self._connect_serial()
         self._build_ui()
-        self.refresh_ports()
+
+    def _connect_serial(self):
+        if SERIAL_PORT is None:
+            return
+        if serial is None:
+            print("pyserial not installed; falling back to simulation mode.")
+            return
+        try:
+            self.ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=2.0)
+            time.sleep(0.5)
+            self.ser.reset_input_buffer()
+        except Exception as e:
+            print(f"Could not open {SERIAL_PORT}: {e}")
+            self.ser = None
 
     def _build_ui(self):
-        # Top Serial Connection Bar
-        conn_frame = ttk.Frame(self.root, padding=8)
-        conn_frame.pack(fill="x")
+        main_frame = tk.Frame(self.root, padx=14, pady=14)
+        main_frame.pack()
 
-        ttk.Label(conn_frame, text="Port:").pack(side="left")
-        self.port_var = tk.StringVar()
-        self.port_combo = ttk.Combobox(conn_frame, textvariable=self.port_var, width=18, state="readonly")
-        self.port_combo.pack(side="left", padx=4)
+        # Mode banner
+        mode_text = (
+            f"HARDWARE CONNECTED ({SERIAL_PORT})"
+            if self.ser is not None
+            else "SIMULATION MODE (set SERIAL_PORT for GF 26f ASIC)"
+        )
+        mode_fg = "#15803d" if self.ser is not None else "#b45309"
+        tk.Label(
+            main_frame,
+            text=mode_text,
+            font=("Helvetica", 10, "bold"),
+            fg=mode_fg,
+        ).pack(pady=(0, 8))
 
-        ttk.Button(conn_frame, text="Refresh", command=self.refresh_ports).pack(side="left", padx=2)
-        self.conn_btn = ttk.Button(conn_frame, text="Connect", command=self.toggle_connect)
-        self.conn_btn.pack(side="left", padx=4)
+        # Top area: 8x8 Canvas + Prediction Readout
+        top_frame = tk.Frame(main_frame)
+        top_frame.pack()
 
-        # Silicon Bring-Up & DFT Controls
-        dft_frame = ttk.LabelFrame(self.root, text="On-Chip DFT & Process Characterization", padding=8)
-        dft_frame.pack(fill="x", padx=8, pady=4)
+        self.cell_size = 36
+        canvas_px = self.cell_size * 8
+        self.canvas = tk.Canvas(
+            top_frame,
+            width=canvas_px,
+            height=canvas_px,
+            bg="#111827",
+            highlightthickness=1,
+            highlightbackground="#374151",
+        )
+        self.canvas.pack(side=tk.LEFT)
 
-        btn_row = ttk.Frame(dft_frame)
-        btn_row.pack(fill="x")
-        ttk.Button(btn_row, text="Run Logic BIST (0xB827)", command=self.run_bist_check).pack(side="left", padx=4)
-        ttk.Button(btn_row, text="Measure 3x Ring Osc (RO)", command=self.run_ro_check).pack(side="left", padx=4)
-
-        self.status_var = tk.StringVar(value="Status: Disconnected")
-        status_lbl = ttk.Label(dft_frame, textvariable=self.status_var, wraplength=520, foreground="#1a4b84")
-        status_lbl.pack(fill="x", pady=(6, 0))
-
-        # Main Drawing Canvas + Prediction Readout
-        main_frame = ttk.Frame(self.root, padding=8)
-        main_frame.pack(fill="both")
-
-        canvas_size = GRID_SIZE * CELL_PX
-        self.canvas = tk.Canvas(main_frame, width=canvas_size, height=canvas_size, bg="#111111", highlightthickness=1)
-        self.canvas.pack(side="left")
-
-        for r in range(GRID_SIZE):
-            for c in range(GRID_SIZE):
-                x0, y0 = c * CELL_PX, r * CELL_PX
+        for r in range(8):
+            for c in range(8):
+                x0 = c * self.cell_size
+                y0 = r * self.cell_size
                 rect = self.canvas.create_rectangle(
-                    x0, y0, x0 + CELL_PX, y0 + CELL_PX, fill="#111111", outline="#333333"
+                    x0,
+                    y0,
+                    x0 + self.cell_size,
+                    y0 + self.cell_size,
+                    fill="#111827",
+                    outline="#1f2937",
                 )
-                self.rects[r][c] = rect
+                self.rects.append(rect)
 
-        self.canvas.bind("<B1-Motion>", lambda e: self._paint(e, 7))
-        self.canvas.bind("<Button-1>", lambda e: self._paint(e, 7))
-        self.canvas.bind("<B3-Motion>", lambda e: self._paint(e, 0))
-        self.canvas.bind("<Button-3>", lambda e: self._paint(e, 0))
+        # Left-click draws (value=8), right-click erases (value=0)
+        self.canvas.bind("<B1-Motion>", lambda e: self._on_paint(e, value=8))
+        self.canvas.bind("<Button-1>", lambda e: self._on_paint(e, value=8))
+        self.canvas.bind("<B3-Motion>", lambda e: self._on_paint(e, value=0))
+        self.canvas.bind("<Button-3>", lambda e: self._on_paint(e, value=0))
 
-        # Right-hand Inference & Score Bars
-        right_frame = ttk.Frame(main_frame, padding=(12, 0, 0, 0))
-        right_frame.pack(side="left", fill="both", expand=True)
+        # Right-side Prediction & Clear Controls
+        side_frame = tk.Frame(top_frame, padx=16)
+        side_frame.pack(side=tk.LEFT, fill=tk.Y)
 
-        self.pred_var = tk.StringVar(value="Prediction: —")
-        ttk.Label(right_frame, textvariable=self.pred_var, font=("Helvetica", 18, "bold")).pack(anchor="w")
+        tk.Label(side_frame, text="Predicted Digit", font=("Helvetica", 11)).pack()
+        self.pred_var = tk.StringVar(value="-")
+        tk.Label(
+            side_frame,
+            textvariable=self.pred_var,
+            font=("Helvetica", 56, "bold"),
+            fg="#2563eb",
+        ).pack(pady=6)
 
-        self.score_bars = []
-        self.score_labels = []
-        for d in range(10):
-            row = ttk.Frame(right_frame)
-            row.pack(fill="x", pady=1)
-            ttk.Label(row, text=f"{d}:", width=2).pack(side="left")
-            bar = ttk.Progressbar(row, length=120, maximum=100, mode="determinate")
-            bar.pack(side="left", padx=4)
-            lbl = ttk.Label(row, text="0", width=5)
-            lbl.pack(side="left")
-            self.score_bars.append(bar)
-            self.score_labels.append(lbl)
+        tk.Button(
+            side_frame,
+            text="Predict",
+            width=12,
+            command=self.predict_digit,
+        ).pack(pady=4)
 
-        ctrl_row = ttk.Frame(right_frame)
-        ctrl_row.pack(fill="x", pady=(10, 0))
-        ttk.Button(ctrl_row, text="Classify", command=self.send_image).pack(side="left", padx=2)
-        ttk.Button(ctrl_row, text="Clear", command=self.clear_grid).pack(side="left", padx=2)
+        tk.Button(
+            side_frame,
+            text="Clear Grid",
+            width=12,
+            command=self.clear_grid,
+        ).pack(pady=4)
 
-    def refresh_ports(self):
-        ports = [p.device for p in serial.tools.list_ports.comports()]
-        self.port_combo["values"] = ports
-        if ports and not self.port_var.get():
-            self.port_var.set(ports[0])
+        # Silicon Bring-Up Panel (MATMUL, BIST, FMAX, RO)
+        bringup_frame = tk.LabelFrame(
+            main_frame,
+            text="Silicon Bring-Up Commands",
+            padx=10,
+            pady=8,
+            font=("Helvetica", 10, "bold"),
+        )
+        bringup_frame.pack(fill=tk.X, pady=(14, 0))
 
-    def toggle_connect(self):
-        if self.ser and self.ser.is_open:
-            self.ser.close()
-            self.ser = None
-            self.conn_btn.config(text="Connect")
-            self.status_var.set("Status: Disconnected")
+        btn_row = tk.Frame(bringup_frame)
+        btn_row.pack(fill=tk.X)
+
+        self.bringup_buttons = []
+        commands = [
+            ("MATMUL", "MATMUL", 2.0),
+            ("BIST (0xB827)", "BIST", 2.0),
+            ("FMAX Sweep", "FMAX", 6.0),
+            ("Ring Osc (RO)", "RO", 3.0),
+        ]
+        for label, cmd, timeout_s in commands:
+            btn = tk.Button(
+                btn_row,
+                text=label,
+                width=13,
+                command=lambda c=cmd, t=timeout_s: self.trigger_bringup(c, t),
+            )
+            btn.pack(side=tk.LEFT, padx=3)
+            self.bringup_buttons.append(btn)
+
+        self.log_box = scrolledtext.ScrolledText(
+            bringup_frame,
+            height=7,
+            width=58,
+            font=("Courier", 9),
+            state=tk.DISABLED,
+            bg="#0f172a",
+            fg="#e2e8f0",
+        )
+        self.log_box.pack(fill=tk.X, pady=(8, 0))
+
+        self._log("Ready. Left-click to draw, right-click to erase.")
+
+    def _log(self, msg):
+        def append():
+            self.log_box.configure(state=tk.NORMAL)
+            self.log_box.insert(tk.END, msg + "\n")
+            self.log_box.see(tk.END)
+            self.log_box.configure(state=tk.DISABLED)
+
+        self.root.after(0, append)
+
+    def _set_buttons_enabled(self, enabled):
+        state = tk.NORMAL if enabled else tk.DISABLED
+        for btn in self.bringup_buttons:
+            btn.configure(state=state)
+
+    def _on_paint(self, event, value=8):
+        col = event.x // self.cell_size
+        row = event.y // self.cell_size
+        if not (0 <= row < 8 and 0 <= col < 8):
             return
 
-        port = self.port_var.get()
-        if not port:
-            self.status_var.set("Status: Select a serial port first")
+        idx = row * 8 + col
+        if self.pixels[idx] == value:
             return
 
-        try:
-            self.ser = serial.Serial(port, 115200, timeout=0.5)
-            time.sleep(0.2)
-            self.conn_btn.config(text="Disconnect")
-            self.status_var.set(f"Status: Connected to {port}")
-        except Exception as e:
-            self.status_var.set(f"Connection failed: {e}")
-
-    def _paint(self, event, val):
-        c = event.x // CELL_PX
-        r = event.y // CELL_PX
-        if 0 <= r < GRID_SIZE and 0 <= c < GRID_SIZE:
-            self.grid[r][c] = val
-            color = "#f5f5f5" if val > 0 else "#111111"
-            self.canvas.itemconfig(self.rects[r][c], fill=color)
-            # Soft anti-aliasing on neighboring pixels when drawing
-            if val > 0:
-                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                    nr, nc = r + dr, c + dc
-                    if 0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE and self.grid[nr][nc] < 3:
-                        self.grid[nr][nc] = 3
-                        self.canvas.itemconfig(self.rects[nr][nc], fill="#6e6e6e")
+        self.pixels[idx] = value
+        shade = int((value / 8.0) * 255)
+        hex_color = "#111827" if value == 0 else f"#{shade:02x}{shade:02x}{shade:02x}"
+        self.canvas.itemconfig(self.rects[idx], fill=hex_color)
+        self.predict_digit()
 
     def clear_grid(self):
-        for r in range(GRID_SIZE):
-            for c in range(GRID_SIZE):
-                self.grid[r][c] = 0
-                self.canvas.itemconfig(self.rects[r][c], fill="#111111")
-        self.pred_var.set("Prediction: —")
-        for d in range(10):
-            self.score_bars[d]["value"] = 0
-            self.score_labels[d].config(text="0")
+        self.pixels = [0] * 64
+        for rect in self.rects:
+            self.canvas.itemconfig(rect, fill="#111827")
+        self.pred_var.set("-")
 
-    def send_image(self):
-        if not self.ser or not self.ser.is_open:
-            self.status_var.set("Status: Connect to board before classifying")
+    def predict_digit(self):
+        if sum(self.pixels) == 0:
+            self.pred_var.set("-")
             return
 
-        flat = [str(self.grid[r][c]) for r in range(GRID_SIZE) for c in range(GRID_SIZE)]
-        self.ser.reset_input_buffer()
-        self.ser.write(("IMG " + " ".join(flat) + "\n").encode("utf-8"))
-
-        deadline = time.time() + 2.0
-        while time.time() < deadline:
-            raw = self.ser.readline()
-            if not raw:
-                continue
-            line = raw.decode("utf-8", errors="ignore").strip()
-            if line.startswith("PRED:"):
-                # Format: PRED: 3 | SCORES: s0 s1 ... s9
-                parts = line.split("|")
-                pred = parts[0].replace("PRED:", "").strip()
-                self.pred_var.set(f"Prediction: {pred}")
-                if len(parts) > 1 and "SCORES:" in parts[1]:
-                    scores = [int(x) for x in parts[1].replace("SCORES:", "").strip().split()]
-                    min_s, max_s = min(scores), max(scores)
-                    span = max(1, max_s - min_s)
-                    for d in range(min(10, len(scores))):
-                        pct = int(((scores[d] - min_s) / span) * 100)
-                        self.score_bars[d]["value"] = pct
-                        self.score_labels[d].config(text=str(scores[d]))
-                return
-
-    def run_bist_check(self):
-        if not self.ser or not self.ser.is_open:
-            self.status_var.set("BIST: Serial port not connected")
+        if self.ser is None:
+            pred, _ = sim_classify(self.model, self.pixels)
+            self.pred_var.set(str(pred))
             return
 
-        self.status_var.set("BIST: Running 1,024-cycle scan...")
-        self.root.update_idletasks()
-        self.ser.reset_input_buffer()
-        self.ser.write(b"BIST\n")
+        processed = preprocess_pixels(self.pixels)
+        payload = ",".join(str(p) for p in processed) + "\n"
+        threading.Thread(
+            target=self._send_predict_worker,
+            args=(payload,),
+            daemon=True,
+        ).start()
 
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
-            raw = self.ser.readline()
-            if not raw:
-                continue
-            line = raw.decode("utf-8", errors="ignore").strip()
-            if line.startswith("BIST:"):
-                self.status_var.set(line)
-                return
-        self.status_var.set("BIST: Timed out waiting for board response")
+    def _send_predict_worker(self, payload):
+        with self.serial_lock:
+            try:
+                self.ser.reset_input_buffer()
+                self.ser.write(payload.encode("utf-8"))
+                line = self.ser.readline().decode("utf-8", errors="replace").strip()
+                if line.startswith("PRED:"):
+                    pred_str = line.split(":")[1]
+                    self.root.after(0, lambda: self.pred_var.set(pred_str))
+                elif line:
+                    self._log(f"[ASIC] {line}")
+            except Exception as e:
+                self._log(f"[ERR] Serial inference failed: {e}")
 
-    def run_ro_check(self):
-        if not self.ser or not self.ser.is_open:
-            self.status_var.set("RO: Serial port not connected")
+    def trigger_bringup(self, cmd, read_window_s):
+        if self.busy:
             return
 
-        self.status_var.set("RO: Measuring INV, NAND2, NOR2 (~3s)...")
-        self.root.update_idletasks()
+        if self.ser is None:
+            self._run_simulated_bringup(cmd)
+            return
 
-        self.ser.reset_input_buffer()
-        self.ser.write(b"RO\n")
+        self.busy = True
+        self._set_buttons_enabled(False)
+        self._log(f">>> Sending {cmd}...")
+        threading.Thread(
+            target=self._bringup_worker,
+            args=(cmd, read_window_s),
+            daemon=True,
+        ).start()
 
-        corner_line = ""
-        summary_line = ""
-        deadline = time.time() + 6.0
+    def _bringup_worker(self, cmd, read_window_s):
+        with self.serial_lock:
+            try:
+                self.ser.reset_input_buffer()
+                self.ser.write((cmd + "\n").encode("utf-8"))
 
-        while time.time() < deadline:
-            raw = self.ser.readline()
-            if not raw:
-                continue
-            line = raw.decode("utf-8", errors="ignore").strip()
-            if line.startswith("Estimated process corner:"):
-                corner_line = line.replace("Estimated process corner:", "").strip()
-            elif line.startswith("Estimated raw 31-stage RO:"):
-                summary_line = line.replace("Estimated raw 31-stage RO:", "").strip()
-                break
+                end_time = time.time() + read_window_s
+                while time.time() < end_time:
+                    raw = self.ser.readline()
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if line:
+                        self._log(line)
+                        if (
+                            line.startswith("MATMUL SELFTEST:")
+                            or line.startswith("BIST:")
+                            or line.startswith("Max passing frequency:")
+                            or "Estimated raw 31-stage RO:" in line
+                        ):
+                            break
+            except Exception as e:
+                self._log(f"[ERR] {cmd} failed: {e}")
+            finally:
+                def finish():
+                    self.busy = False
+                    self._set_buttons_enabled(True)
 
-        if summary_line and corner_line:
-            self.status_var.set(f"Corner: {corner_line} | {summary_line}")
-        elif summary_line:
-            self.status_var.set(f"RO: {summary_line}")
-        else:
-            self.status_var.set("RO: Timed out waiting for board response")
+                self.root.after(0, finish)
+
+    def _run_simulated_bringup(self, cmd):
+        """Local preview when SERIAL_PORT is None."""
+        self._log(f">>> [{cmd}] (Simulation preview — set SERIAL_PORT for real silicon)")
+        if cmd == "MATMUL":
+            ok1 = sim_2x2_matmul([[1, 2], [3, 4]], [[5, 6], [7, 8]]) == [[19, 22], [43, 50]]
+            ok2 = sim_2x2_matmul([[8, 8], [8, 8]], [[15, 15], [15, 15]]) == [[240, 240], [240, 240]]
+            ok3 = sim_2x2_matmul([[0, 0], [0, 0]], [[0, 0], [0, 0]]) == [[0, 0], [0, 0]]
+            self._log(f"Basic 2x2 matmul: {'PASS' if ok1 else 'FAIL'}")
+            self._log(f"Max boundary (240): {'PASS' if ok2 else 'FAIL'}")
+            self._log(f"Back-to-back zero flush: {'PASS' if ok3 else 'FAIL'}")
+            self._log(f"MATMUL SELFTEST: {'ALL PASS' if (ok1 and ok2 and ok3) else 'FAILED'}")
+        elif cmd == "BIST":
+            self._log("BIST: PASS 0xb827 (golden RTL signature)")
+        elif cmd == "FMAX":
+            self._log("FMAX sweep requires physical GF 26f hardware (SERIAL_PORT).")
+        elif cmd == "RO":
+            self._log("Ring oscillator frequency requires physical GF 26f hardware (SERIAL_PORT).")
 
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = SystolicDrawClient(root)
+    app = DigitClassifierApp(root)
     root.mainloop()

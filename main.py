@@ -1,143 +1,317 @@
 import json
 import sys
 import time
-import select
-from machine import Pin
+from machine import PWM, Pin
 from ttboard.demoboard import DemoBoard
 from ttboard.mode import RPMode
 
-# ==============================================================================
-# Design Constants & Post-P&R Calibrated Baselines (GF180MCU 7T 5V/3.3V)
-# ==============================================================================
-GOLDEN_BIST_SIG   = 0xB827  # 1,024-cycle Logic BIST MISR golden signature
-TT_INV_MHZ        = 129.28  # Post-P&R TT (25C, 3.30V) 31-stage clkinv_1 frequency
-TT_NOR_NAND_RATIO = 0.820   # Post-P&R TT f_NOR2 / f_NAND2 skew baseline
+# -----------------------------------------------------------------------------
+# Constants & Pin Masks
+# -----------------------------------------------------------------------------
+# uio[0]=load_weight (in), uio[1]=col_select (in), uio[2]=bist_en (in),
+# uio[3]=bist_done (out),  uio[4]=ro_en (in),      uio[5]=ro_out (out),
+# uio[7:6]=ro_sel (in: 00=INV, 01=NOR2, 10=NAND2)
+UIO_OE_PICO = 0b1101_0111
+GOLDEN_BIST_SIG = 0xB827
 
-# Bidirectional Pin Map (uio[7:0]):
-#   [0] load_w   (input)
-#   [1] start    (input)
-#   [2] bist_en  (input)
-#   [3] bist_done(output)
-#   [4] ro_en    (input)
-#   [5] ro_out   (output - 31-stage RO divided by 65,536)
-#   [7:6] ro_sel (input: 00=INV, 01=NOR2, 10=NAND2, 11=OFF)
-UIO_OE_PICO = 0b11010111    # RP2040/RP2350 drives uio[7:6, 4, 2:0]; reads uio[5, 3]
+# Common-cathode 7-segment bitmasks (gfedcba) for digits 0-9
+SEG7_DIGITS = (
+    0x3F,  # 0
+    0x06,  # 1
+    0x5B,  # 2
+    0x4F,  # 3
+    0x66,  # 4
+    0x6D,  # 5
+    0x7D,  # 6
+    0x07,  # 7
+    0x7F,  # 8
+    0x6F,  # 9
+)
 
-# ==============================================================================
-# Hardware Control Helpers
-# ==============================================================================
-def init_board():
-    tt = DemoBoard.get()
+
+# -----------------------------------------------------------------------------
+# Hardware Initialization & Helpers
+# -----------------------------------------------------------------------------
+def init_chip(tt):
+    """Selects tt_um_systolic_array, configures bidirectional pins, and resets."""
     tt.mode = RPMode.ASIC_RP_CONTROL
     tt.shuttle.tt_um_systolic_array.enable()
     tt.uio_oe_pico.value = UIO_OE_PICO
-    tt.uio_in.value = 0x00
-    tt.ui_in.value = 0x00
+    tt.clock_project_stop()
+
+    tt.ui_in.value = 0
+    tt.uio_in.value = 0
     tt.reset_project(True)
-    time.sleep_ms(2)
-    tt.reset_project(False)
-    return tt
-
-
-def pulse_clock(tt, cycles=1):
-    for _ in range(cycles):
+    for _ in range(3):
         tt.clock_project_once()
+    tt.reset_project(False)
+    tt.clock_project_once()
 
 
-def run_bist(tt):
-    """Runs the 1,024-cycle on-chip Logic BIST and compares against 0xB827."""
+def display_digit_on_7seg(tt, digit):
+    """Bodge: switches to tt_um_factory_test (Project 0) to drive the PCB 7-seg."""
+    if 0 <= digit <= 9:
+        tt.shuttle.tt_um_factory_test.enable()
+        tt.ui_in.value = SEG7_DIGITS[digit]
+        tt.uio_in.value = 0x00
+
+
+def run_2x2_matmul(tt, A, W):
+    """Executes one 6-cycle 2x2 INT4 matmul on tt_um_systolic_array."""
+    # Phase 1: Load weights (load_weight = 1, bist_en = 0, ro_en = 0)
+    tt.uio_in.value = 0b0000_0001
+    tt.ui_in.value = ((W[1][1] & 0xF) << 4) | (W[0][1] & 0xF)  # Tick 1: Right col
+    tt.clock_project_once()
+    tt.ui_in.value = ((W[1][0] & 0xF) << 4) | (W[0][0] & 0xF)  # Tick 2: Left col
+    tt.clock_project_once()
+
+    # Phase 2: Stream skewed activations (load_weight = 0, col_select = 0)
+    tt.uio_in.value = 0b0000_0000
+    tt.ui_in.value = A[0][0] & 0xF                              # Tick 3
+    tt.clock_project_once()
+
+    tt.ui_in.value = ((A[0][1] & 0xF) << 4) | (A[1][0] & 0xF)  # Tick 4 -> c00
+    tt.clock_project_once()
+    c00 = tt.uo_out.value
+
+    tt.ui_in.value = (A[1][1] & 0xF) << 4                       # Tick 5 -> c10, c01
+    tt.clock_project_once()
+    c10 = tt.uo_out.value
+    tt.uio_in.value = 0b0000_0010                               # col_select = 1
+    c01 = tt.uo_out.value
+
+    tt.ui_in.value = 0                                          # Tick 6 -> c11
+    tt.clock_project_once()
+    c11 = tt.uo_out.value
+
+    tt.uio_in.value = 0b0000_0000
+    return [[c00, c01], [c10, c11]]
+
+
+# -----------------------------------------------------------------------------
+# 2-Layer (64->32->10) INT4 MLP Inference on tt_um_systolic_array
+# -----------------------------------------------------------------------------
+def load_model(path="digit_model.json"):
+    with open(path, "r") as f:
+        return json.load(f)
+
+
+def _run_layer_asic(tt, x_vec, layer):
+    """Tiles a dense layer across tt_um_systolic_array using all 4 PEs."""
+    W = layer["W_uint4"]
+    zp = layer["zp"]
+    scale = layer["scale"]
+    bias = layer["bias"]
+    out_dim = len(W)
+    in_dim = len(x_vec)
+
+    x_sum = sum(x_vec)
+    out = [0.0] * out_dim
+
+    for c in range(0, out_dim, 2):
+        acc0 = 0
+        acc1 = 0
+        w0 = W[c]
+        w1 = W[c + 1]
+
+        for k in range(0, in_dim, 4):
+            A = [[x_vec[k], x_vec[k + 1]], [x_vec[k + 2], x_vec[k + 3]]]
+            W_first = [[w0[k], w1[k]], [w0[k + 1], w1[k + 1]]]
+            W_second = [[w0[k + 2], w1[k + 2]], [w0[k + 3], w1[k + 3]]]
+
+            r1 = run_2x2_matmul(tt, A, W_first)
+            r2 = run_2x2_matmul(tt, A, W_second)
+            acc0 += r1[0][0] + r2[1][0]
+            acc1 += r1[0][1] + r2[1][1]
+
+        out[c] = (acc0 - zp[c] * x_sum) * scale[c] + bias[c]
+        out[c + 1] = (acc1 - zp[c + 1] * x_sum) * scale[c + 1] + bias[c + 1]
+
+    return out
+
+
+def classify_pixels(tt, model, pixels):
+    """Runs 2-layer (64->32->10) INT4 MLP inference on tt_um_systolic_array."""
+    init_chip(tt)
+    z1 = _run_layer_asic(tt, pixels, model["layer1"])
+    h_int = [min(8, max(0, int(round(v)))) for v in z1]
+    scores = _run_layer_asic(tt, h_int, model["layer2"])
+
+    pred = max(range(10), key=lambda i: scores[i])
+    display_digit_on_7seg(tt, pred)
+    return pred, [round(s, 2) for s in scores]
+
+
+# -----------------------------------------------------------------------------
+# On-Silicon Matrix Multiplication Smoke-Test Suite
+# -----------------------------------------------------------------------------
+def run_matmul_selftest(tt):
+    """Runs the core cocotb matrix test cases on real silicon."""
+    init_chip(tt)
+    all_passed = True
+
+    cases = [
+        (
+            "Basic 2x2 matmul",
+            [[1, 2], [3, 4]],
+            [[5, 6], [7, 8]],
+            [[19, 22], [43, 50]],
+        ),
+        (
+            "Max boundary (240)",
+            [[8, 8], [8, 8]],
+            [[15, 15], [15, 15]],
+            [[240, 240], [240, 240]],
+        ),
+        (
+            "Back-to-back zero flush",
+            [[0, 0], [0, 0]],
+            [[0, 0], [0, 0]],
+            [[0, 0], [0, 0]],
+        ),
+    ]
+
+    for name, A, W, expected in cases:
+        got = run_2x2_matmul(tt, A, W)
+        ok = (got == expected)
+        all_passed = all_passed and ok
+        print("{}: {} (got={})".format(name, "PASS" if ok else "FAIL", got))
+
+    print("MATMUL SELFTEST:", "ALL PASS" if all_passed else "FAILED")
+    return all_passed
+
+
+# -----------------------------------------------------------------------------
+# Logic BIST (Fmax Sweep)
+# -----------------------------------------------------------------------------
+def run_lbist(tt, freq_hz=1_000_000):
+    """Runs 1,024-cycle LBIST at freq_hz and returns (passed, signature)."""
     tt.mode = RPMode.ASIC_RP_CONTROL
     tt.shuttle.tt_um_systolic_array.enable()
     tt.uio_oe_pico.value = UIO_OE_PICO
+    tt.clock_project_PWM(freq_hz)
 
-    # Reset cleanly with bist_en=0
-    tt.uio_in.value = 0x00
-    tt.ui_in.value = 0x00
+    # Clear BIST (bist_en = 0) and pulse reset
+    tt.uio_in.value = 0b0000_0000
     tt.reset_project(True)
-    pulse_clock(tt, 2)
+    time.sleep_ms(1)
     tt.reset_project(False)
 
-    # Assert bist_en (uio[2] = 1) and clock through 1,024 patterns + margin
-    tt.uio_in.value = (1 << 2)
-    done = False
-    for _ in range(1100):
-        pulse_clock(tt, 1)
-        if (tt.uio_out.value >> 3) & 0x1:
-            done = True
-            break
+    # Start LBIST (bist_en = 1, col_select = 0)
+    tt.uio_in.value = 0b0000_0100
 
-    sig_lo = tt.uo_out.value & 0xFF
-    pulse_clock(tt, 1)
-    sig_hi = tt.uo_out.value & 0xFF
+    # Wait for bist_done (uio_out[3] == 1) with 100 ms timeout
+    t0 = time.ticks_ms()
+    while not ((tt.uio_out.value >> 3) & 1):
+        if time.ticks_diff(time.ticks_ms(), t0) > 100:
+            tt.uio_in.value = 0
+            tt.clock_project_stop()
+            return False, None
+
+    # Read low byte (0x27) then high byte (0xB8)
+    sig_lo = tt.uo_out.value
+    tt.uio_in.value = 0b0000_0110  # bist_en = 1, col_select = 1
+    sig_hi = tt.uo_out.value
+
+    tt.uio_in.value = 0b0000_0000
+    tt.clock_project_stop()
+
     sig = (sig_hi << 8) | sig_lo
-
-    # Return to functional mode
-    tt.uio_in.value = 0x00
-    passed = done and (sig == GOLDEN_BIST_SIG)
-    print(
-        "BIST: {} | done={} | sig=0x{:04X} (expected 0x{:04X})".format(
-            "PASS" if passed else "FAIL", int(done), sig, GOLDEN_BIST_SIG
-        )
-    )
-    return passed, sig
+    return (sig == GOLDEN_BIST_SIG), sig
 
 
-def _measure_single_ro(tt, ro_sel_bits, window_ms=1000):
-    """Measures divided RO frequency on uio[5] over `window_ms` milliseconds."""
-    # Set ro_en = 1 (bit 4) and ro_sel = ro_sel_bits (bits 7:6)
-    tt.uio_in.value = (1 << 4) | ((ro_sel_bits & 0x3) << 6)
-    time.sleep_ms(5)
-
-    ro_pin = tt.uio_out[5]
-    edges = 0
-    last = ro_pin.value
-    t_start = time.ticks_ms()
-
-    while time.ticks_diff(time.ticks_ms(), t_start) < window_ms:
-        cur = ro_pin.value
-        if cur != last:
-            if cur == 1:
-                edges += 1
-            last = cur
-
-    elapsed_s = time.ticks_diff(time.ticks_ms(), t_start) / 1000.0
-    tt.uio_in.value = 0x00
-
-    if elapsed_s <= 0 or edges == 0:
-        return "FAIL", 0.0, 0.0
-
-    div_hz = edges / elapsed_s
-    raw_mhz = (div_hz * 65536.0) / 1e6
-    return "OK", div_hz, raw_mhz
+def sweep_fmax(tt, freqs_mhz=(1, 5, 10, 15, 20, 25, 30, 40, 50)):
+    """Sweeps clock frequencies to find the highest passing Fmax."""
+    max_pass = 0
+    for f in freqs_mhz:
+        passed, sig = run_lbist(tt, f * 1_000_000)
+        sig_str = "0x{:04X}".format(sig) if sig is not None else "TIMEOUT"
+        status = "PASS" if passed else "FAIL"
+        print("{:>3} MHz -> {} [{}]".format(f, sig_str, status))
+        if passed:
+            max_pass = f
+    print("Max passing frequency: {} MHz".format(max_pass))
+    return max_pass
 
 
-def _classify_corner(mhz_inv, nor_nand):
-    """Classifies silicon die into FF, TT, SS, FS, or SF from TT baselines."""
-    if mhz_inv <= 0 or nor_nand <= 0:
-        return "UNKNOWN (no toggle)"
+# -----------------------------------------------------------------------------
+# Hardware PWM Edge Counter for Ring Oscillator
+# -----------------------------------------------------------------------------
+def _count_edges_hw_pwm(gpio_num, window_ms):
+    """Uses RP2040/RP2350 PWM slice in rising-edge counter mode on an odd GPIO (PWM_B)."""
+    import machine
 
-    speed_rel = (mhz_inv - TT_INV_MHZ) / TT_INV_MHZ
-    skew_rel  = (nor_nand - TT_NOR_NAND_RATIO) / TT_NOR_NAND_RATIO
+    is_rp2350 = "RP2350" in sys.implementation._machine
+    pwm_base = 0x400A8000 if is_rp2350 else 0x40050000
 
-    # +/-12% window around calibrated TT baselines
-    if abs(speed_rel) < 0.12 and skew_rel <= -0.12:
-        corner = "FS (Fast NMOS / Slow PMOS)"
-    elif abs(speed_rel) < 0.12 and skew_rel >= 0.12:
-        corner = "SF (Slow NMOS / Fast PMOS)"
-    elif speed_rel >= 0.12:
-        corner = "FF (Fast NMOS / Fast PMOS)"
-    elif speed_rel <= -0.12:
-        corner = "SS (Slow NMOS / Slow PMOS)"
+    # Odd GPIO pins map to PWM channel B (required for edge-counting mode)
+    if (gpio_num & 1) == 0:
+        return None
+
+    pwm_slice = (gpio_num >> 1) & 7
+    slice_offset = pwm_base + (pwm_slice * 0x14)
+    CSR = slice_offset + 0x00
+    DIV = slice_offset + 0x04
+    CTR = slice_offset + 0x08
+    TOP = slice_offset + 0x10
+
+    pin = Pin(gpio_num, Pin.IN)
+    pwm_obj = PWM(pin)
+
+    machine.mem32[CSR] = 0
+    machine.mem32[TOP] = 0xFFFF
+    machine.mem32[DIV] = 0x0010
+    machine.mem32[CTR] = 0
+
+    t0 = time.ticks_us()
+    machine.mem32[CSR] = (3 << 4) | 1  # Enable rising-edge count on channel B
+    time.sleep_ms(window_ms)
+    machine.mem32[CSR] = 0             # Freeze counter immediately
+    elapsed_us = time.ticks_diff(time.ticks_us(), t0)
+    count = machine.mem32[CTR] & 0xFFFF
+
+    pwm_obj.deinit()
+    Pin(gpio_num, Pin.IN)
+    return count, elapsed_us
+
+
+def _measure_single_ro(tt, ro_sel, window_ms):
+    """Measures one ring oscillator (ro_sel: 0=INV, 1=NOR2, 2=NAND2)."""
+    # ro_en = uio_in[4], ro_sel = uio_in[7:6]
+    tt.uio_in.value = ((ro_sel & 0x3) << 6) | 0b0001_0000
+    time.sleep_ms(2)
+
+    try:
+        ro_gpio = tt.pins.uio5.raw_pin.id()
+    except Exception:
+        ro_gpio = 26
+
+    hw_res = _count_edges_hw_pwm(ro_gpio, window_ms)
+
+    if hw_res is not None:
+        edges, elapsed_us = hw_res
+        div_hz = (edges * 1_000_000.0) / elapsed_us
+        method = "HW_PWM"
     else:
-        corner = "TT (Typical / Typical)"
+        edges = 0
+        prev = (tt.uio_out.value >> 5) & 1
+        t0 = time.ticks_us()
+        while time.ticks_diff(time.ticks_us(), t0) < (window_ms * 1000):
+            cur = (tt.uio_out.value >> 5) & 1
+            if cur and not prev:
+                edges += 1
+            prev = cur
+        elapsed_us = time.ticks_diff(time.ticks_us(), t0)
+        div_hz = (edges * 1_000_000.0) / elapsed_us
+        method = "POLL"
 
-    return "{} [speed {:+.1f}%, skew {:+.1f}%]".format(
-        corner, speed_rel * 100.0, skew_rel * 100.0
-    )
+    tt.uio_in.value = 0b0000_0000
+    raw_mhz = (div_hz * 65536.0) / 1_000_000.0
+    return method, div_hz, raw_mhz
 
 
 def measure_ring_osc(tt, window_ms=1000):
-    """Measures all three 31-stage ROs (INV, NAND2, NOR2) and prints process corner."""
+    """Measures all three 31-stage ROs (INV, NAND2, NOR2) and prints skew ratios."""
     tt.mode = RPMode.ASIC_RP_CONTROL
     tt.shuttle.tt_um_systolic_array.enable()
     tt.uio_oe_pico.value = UIO_OE_PICO
@@ -153,10 +327,6 @@ def measure_ring_osc(tt, window_ms=1000):
     print("[{}] NOR2  RO divided: {:.1f} Hz | {:.2f} MHz".format(m_nor, div_nor, mhz_nor))
 
     nor_nand = (mhz_nor / mhz_nand) if mhz_nand > 0 else 0.0
-    corner_str = _classify_corner(mhz_inv, nor_nand)
-
-    # Printed before the summary line so draw_client.py captures both
-    print("Estimated process corner: {}".format(corner_str))
     print(
         "Estimated raw 31-stage RO: INV={:.2f} MHz | NAND2={:.2f} MHz | NOR2={:.2f} MHz | NOR2/NAND2={:.3f}".format(
             mhz_inv, mhz_nand, mhz_nor, nor_nand
@@ -165,115 +335,16 @@ def measure_ring_osc(tt, window_ms=1000):
     return mhz_inv, mhz_nand, mhz_nor, nor_nand
 
 
-# ==============================================================================
-# 2x2 INT4 Systolic Array Matrix Multiply & Digit Inference
-# ==============================================================================
-def _pack_nibbles(hi_val, lo_val):
-    return ((hi_val & 0xF) << 4) | (lo_val & 0xF)
-
-
-def _to_int8(byte_val):
-    return byte_val - 256 if (byte_val & 0x80) else byte_val
-
-
-def systolic_matmul_2x2(tt, a_tile, b_tile):
-    """
-    Computes 2x2 INT4 matmul C = A * B on the hardware systolic array.
-    a_tile: 2x2 list [[a00, a01], [a10, a11]] (INT4: -8..7)
-    b_tile: 2x2 list [[b00, b01], [b10, b11]] (INT4: -8..7)
-    """
-    # Load weight stationary B tile (row 1 first, then row 0)
-    tt.uio_in.value = (1 << 0)  # load_w = 1
-    tt.ui_in.value = _pack_nibbles(b_tile[1][1], b_tile[1][0])
-    pulse_clock(tt, 1)
-    tt.ui_in.value = _pack_nibbles(b_tile[0][1], b_tile[0][0])
-    pulse_clock(tt, 1)
-
-    # Stream skewed activations A with start = 1 (uio[1] = 1)
-    tt.uio_in.value = (1 << 1)
-    # Cycle 0: a00, 0
-    tt.ui_in.value = _pack_nibbles(0, a_tile[0][0])
-    pulse_clock(tt, 1)
-    # Cycle 1: a01, a10
-    tt.ui_in.value = _pack_nibbles(a_tile[1][0], a_tile[0][1])
-    pulse_clock(tt, 1)
-    # Cycle 2: 0, a11
-    tt.ui_in.value = _pack_nibbles(a_tile[1][1], 0)
-    pulse_clock(tt, 1)
-
-    # Drain pipeline and read accumulators
-    tt.ui_in.value = 0x00
-    pulse_clock(tt, 3)
-
-    c00 = _to_int8(tt.uo_out.value & 0xFF)
-    pulse_clock(tt, 1)
-    c01 = _to_int8(tt.uo_out.value & 0xFF)
-    pulse_clock(tt, 1)
-    c10 = _to_int8(tt.uo_out.value & 0xFF)
-    pulse_clock(tt, 1)
-    c11 = _to_int8(tt.uo_out.value & 0xFF)
-
-    tt.uio_in.value = 0x00
-    return [[c00, c01], [c10, c11]]
-
-
-def load_model(path="digit_model.json"):
-    try:
-        with open(path, "r") as f:
-            return json.load(f)
-    except Exception as e:
-        print("WARN: Could not load {}: {}".format(path, e))
-        return None
-
-
-def predict_digit(tt, pixels_64, model):
-    """Tiles 1x64 * 64x10 INT4 matmul onto the 2x2 hardware systolic array."""
-    if model is None:
-        return -1, [0] * 10
-
-    weights = model["weights"]  # 64 x 10 INT4 matrix
-    bias = model.get("bias", [0] * 10)
-    scores = list(bias)
-
-    # Pad 1x64 input vector to 2x64 (second row zeros) and 64x10 weights to 64x10
-    for col in range(0, 10, 2):
-        acc0, acc1 = 0, 0
-        for k in range(0, 64, 2):
-            a_tile = [
-                [pixels_64[k], pixels_64[k + 1]],
-                [0, 0],
-            ]
-            b_tile = [
-                [weights[k][col], weights[k][col + 1]],
-                [weights[k + 1][col], weights[k + 1][col + 1]],
-            ]
-            c_tile = systolic_matmul_2x2(tt, a_tile, b_tile)
-            acc0 += c_tile[0][0]
-            acc1 += c_tile[0][1]
-        scores[col] += acc0
-        scores[col + 1] += acc1
-
-    best_digit = 0
-    for d in range(1, 10):
-        if scores[d] > scores[best_digit]:
-            best_digit = d
-    return best_digit, scores
-
-
-# ==============================================================================
-# Serial Command Loop for Host GUI (draw_client.py)
-# ==============================================================================
+# -----------------------------------------------------------------------------
+# Main Serial Loop (for draw_client.py + interactive bring-up commands)
+# -----------------------------------------------------------------------------
 def main():
-    tt = init_board()
+    tt = DemoBoard()
     model = load_model("digit_model.json")
-    print("READY: tt_um_systolic_array initialized")
-
-    poll = select.poll()
-    poll.register(sys.stdin, select.POLLIN)
+    init_chip(tt)
+    print("READY (send 64 comma-separated pixels, or MATMUL / BIST / FMAX / RO)")
 
     while True:
-        if not poll.poll(50):
-            continue
         line = sys.stdin.readline()
         if not line:
             continue
@@ -281,20 +352,25 @@ def main():
         if not cmd:
             continue
 
-        if cmd == "BIST":
-            run_bist(tt)
+        if cmd == "MATMUL":
+            run_matmul_selftest(tt)
+        elif cmd == "BIST":
+            passed, sig = run_lbist(tt, 1_000_000)
+            print("BIST:", "PASS" if passed else "FAIL", hex(sig) if sig is not None else "TIMEOUT")
+        elif cmd == "FMAX":
+            sweep_fmax(tt)
         elif cmd == "RO":
-            measure_ring_osc(tt, window_ms=1000)
-        elif cmd.startswith("IMG "):
-            parts = cmd[4:].split()
-            if len(parts) != 64:
-                print("ERR: Expected 64 pixel values, got {}".format(len(parts)))
-                continue
-            pixels = [max(-8, min(7, int(v))) for v in parts]
-            digit, scores = predict_digit(tt, pixels, model)
-            print("PRED: {} | SCORES: {}".format(digit, " ".join(str(s) for s in scores)))
+            measure_ring_osc(tt)
         else:
-            print("ERR: Unknown command '{}'".format(cmd))
+            try:
+                pixels = [int(x) for x in cmd.split(",")]
+                if len(pixels) != 64:
+                    print("ERR: expected 64 pixels")
+                    continue
+                pred, scores = classify_pixels(tt, model, pixels)
+                print("PRED:{}:{}".format(pred, ",".join(str(s) for s in scores)))
+            except Exception as e:
+                print("ERR:", e)
 
 
 if __name__ == "__main__":
